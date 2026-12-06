@@ -26,6 +26,7 @@ const emailRoutes = require('./routes/emailRoutes');
 const ipBlockMiddleware = require('./middleware/ipBlock');
 const activityLogger = require('./middleware/activityLogger'); // <-- Added
 const campaignRoutes = require('./routes/campaignRoutes');
+const opportunityRoutes = require('./routes/opportunityRoutes');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -66,6 +67,7 @@ app.use('/api/referrals', referralRoutes);
 app.use('/api/founders-live', foundersLiveRoutes);
 app.use('/api/paystack', paystackRoutes);
 app.use('/api/email', emailRoutes);
+app.use('/api/opportunities', opportunityRoutes);
 
 // Update platform stats daily
 const updatePlatformStats = async () => {
