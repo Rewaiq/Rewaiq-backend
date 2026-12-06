@@ -46,6 +46,7 @@ admin.patch('/:id/archive', c.adminArchive);
 admin.patch('/:id/expire', c.adminExpire);
 admin.patch('/:id/reject', c.adminReject);
 admin.patch('/:id/verify', c.adminVerify);
+admin.get('/:id/verification-history', c.adminVerificationHistory);
 router.use('/admin', admin);
 
 // ---------------- SIGNED IN USER (own bookmarks only; user id always comes from the token)

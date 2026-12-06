@@ -40,11 +40,14 @@ const seed = async (o = {}) => {
     application_url: 'https://example.org/apply', status: 'published', visibility: 'public', deadline: null, ...o };
   const r = await pool.query(
     `INSERT INTO opportunities (title, organisation, description, category, application_url, status, visibility, deadline,
-       compensation_type, work_mode, published_at, contact_email, verification_notes, rejection_reason, created_by)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, CASE WHEN $6::varchar = 'published' THEN NOW() END, 'hr@example.org', 'internal note', 'internal reason', $11)
+       compensation_type, work_mode, published_at, contact_email, verification_notes, rejection_reason, created_by,
+       is_verified, verified_by, verified_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, CASE WHEN $6::varchar = 'published' THEN NOW() END, 'hr@example.org', 'internal note', 'internal reason', $11,
+       $12::boolean, CASE WHEN $12::boolean THEN $11::integer END, CASE WHEN $12::boolean THEN NOW() END)
      RETURNING id`,
     [d.title, d.organisation, d.description, d.category, d.application_url, d.status, d.visibility, d.deadline,
-     d.compensation_type || 'paid', d.work_mode || 'remote', ids.admin]);
+     d.compensation_type || 'paid', d.work_mode || 'remote', ids.admin,
+     d.verified !== undefined ? d.verified : ['published', 'expired'].includes(d.status)]);
   return r.rows[0].id;
 };
 const futureDate = (days) => new Date(Date.now() + days * 864e5).toISOString().slice(0, 10);
@@ -125,7 +128,7 @@ describe('public browsing', () => {
     assert.equal(r.body.opportunity.locked, false);
     assert.equal(r.body.opportunity.application_url, 'https://example.org/apply');
     for (const k of ['verification_notes', 'rejection_reason', 'created_by', 'verified_by']) assert.equal(k in r.body.opportunity, false);
-    assert.equal(r.body.opportunity.is_verified, false);
+    assert.equal(r.body.opportunity.is_verified, true);
   });
 
   test('draft, pending, rejected and archived listings return 404 publicly', async () => {
@@ -259,6 +262,7 @@ describe('admin permissions', () => {
     ['POST', '/api/opportunities/admin/upload-image'], ['POST', '/api/opportunities/admin'],
     ['GET', `/api/opportunities/admin/${id}`], ['PUT', `/api/opportunities/admin/${id}`],
     ...['review', 'publish', 'unpublish', 'archive', 'expire', 'reject', 'verify'].map(a => ['PATCH', `/api/opportunities/admin/${id}/${a}`]),
+    ['GET', `/api/opportunities/admin/${id}/verification-history`],
   ];
   test('anonymous requests get 401 on every admin endpoint', async () => {
     for (const [m, p] of endpoints()) assert.equal((await call(m, p, { body: {} })).status, 401, `${m} ${p}`);
@@ -308,27 +312,23 @@ describe('admin management', () => {
     assert.equal((await call('GET', `/api/opportunities/${r.body.id}`)).status, 404);
   });
 
-  test('full lifecycle: review, preview, publish, verify, edit resets verification, unpublish, archive', async () => {
+  test('full lifecycle: review, preview, verify, publish, edit, unpublish, archive', async () => {
     const id = (await call('POST', '/api/opportunities/admin', { token: adminTok, body: valid() })).body.id;
     const P = (a, body) => call('PATCH', `/api/opportunities/admin/${id}/${a}`, { token: adminTok, body });
     assert.equal((await P('review')).status, 200);
     const prev = await call('GET', `/api/opportunities/admin/${id}`, { token: adminTok });
     assert.equal(prev.body.opportunity.status, 'pending_review');
     assert.equal((await call('GET', `/api/opportunities/${id}`)).status, 404);
+    assert.equal((await P('publish')).status, 409);              // not verified yet
+    assert.equal((await P('verify', {})).status, 400);           // notes are required
+    assert.equal((await P('verify', { notes: 'Confirmed on the official website and by email' })).status, 200);
     assert.equal((await P('publish')).status, 200);
     const live = await call('GET', `/api/opportunities/${id}`);
-    assert.equal(live.status, 200); assert.equal(live.body.opportunity.is_verified, false);
-    assert.equal((await P('verify', {})).status, 400);
-    assert.equal((await P('verify', { notes: 'Confirmed on the official website and by email' })).status, 200);
-    const v = await call('GET', `/api/opportunities/${id}`);
-    assert.equal(v.body.opportunity.is_verified, true); assert.ok(v.body.opportunity.verified_at);
-    assert.equal('verification_notes' in v.body.opportunity, false);
+    assert.equal(live.status, 200); assert.equal(live.body.opportunity.is_verified, true); assert.ok(live.body.opportunity.verified_at);
+    assert.equal('verification_notes' in live.body.opportunity, false);
     const e1 = await call('PUT', `/api/opportunities/admin/${id}`, { token: adminTok, body: { description: 'Updated text' } });
-    assert.equal(e1.body.verification_reset, false);
-    assert.equal((await call('GET', `/api/opportunities/${id}`)).body.opportunity.is_verified, true);
-    const e2 = await call('PUT', `/api/opportunities/admin/${id}`, { token: adminTok, body: { application_url: 'https://other.example/apply' } });
-    assert.equal(e2.body.verification_reset, true);
-    assert.equal((await call('GET', `/api/opportunities/${id}`)).body.opportunity.is_verified, false);
+    assert.equal(e1.body.verification_reset, false); assert.equal(e1.body.unpublished, false);
+    assert.equal((await call('GET', `/api/opportunities/${id}`)).status, 200);
     assert.equal((await P('unpublish')).status, 200);
     assert.equal((await call('GET', `/api/opportunities/${id}`)).status, 404);
     assert.equal((await P('archive')).status, 200);
@@ -338,7 +338,9 @@ describe('admin management', () => {
   test('cannot publish after the deadline; reject needs a reason; invalid transitions are refused', async () => {
     const id = (await call('POST', '/api/opportunities/admin', { token: adminTok, body: { ...valid(), deadline: '2020-05-05' } })).body.id;
     const P = (a, body) => call('PATCH', `/api/opportunities/admin/${id}/${a}`, { token: adminTok, body });
-    assert.equal((await P('publish')).status, 400);
+    assert.equal((await P('publish')).status, 409);              // unverified is refused first
+    assert.equal((await P('verify', { notes: 'Checked on the official site' })).status, 200);
+    assert.equal((await P('publish')).status, 400);              // verified, but the deadline passed
     assert.equal((await P('reject', {})).status, 400);
     assert.equal((await P('reject', { reason: 'Could not verify the organisation' })).status, 200);
     assert.equal((await P('publish')).status, 409);
@@ -391,7 +393,7 @@ describe('regression: existing services unaffected', () => {
   });
   test('opportunity code contains no wallet, coin, transaction or reward logic', () => {
     const files = ['src/controllers/opportunityController.js', 'src/routes/opportunityRoutes.js', 'src/middleware/optionalAuth.js',
-      'src/validators/opportunityValidation.js', 'src/config/opportunityUpload.js', 'src/migrations/001_opportunities.up.sql'];
+      'src/validators/opportunityValidation.js', 'src/config/opportunityUpload.js', 'src/migrations/001_opportunities.up.sql', 'src/migrations/002_opportunity_verification.up.sql'];
     for (const f of files) {
       const code = fs.readFileSync(path.join(__dirname, '..', f), 'utf8').replace(/^\s*(\/\/|--).*$/gm, '');
       assert.doesNotMatch(code, /coin_balance|transactions|wallet|reward|paystack|campaign_requests|promo_/i, f);
@@ -406,5 +408,144 @@ describe('regression: existing services unaffected', () => {
     const prof = fs.readFileSync(path.join(__dirname, '..', 'src/config/cloudinary.js'), 'utf8');
     assert.match(prof, /rewaiq\/profiles/);
     assert.doesNotMatch(prof, /opportunit/i);
+  });
+});
+
+describe('verification before publication', () => {
+  const valid = (o = {}) => ({ title: 'Verify Me', organisation: 'Delta Org', description: 'Needs checking', category: 'training',
+    application_url: 'https://delta.example/apply', deadline: futureDate(25), ...o });
+  const create = async (o) => (await call('POST', '/api/opportunities/admin', { token: adminTok, body: valid(o) })).body.id;
+  const P = (id, a, body, token = adminTok) => call('PATCH', `/api/opportunities/admin/${id}/${a}`, { token, body });
+  const history = async (id) => (await call('GET', `/api/opportunities/admin/${id}/verification-history`, { token: adminTok })).body.history;
+  const state = async (id) => (await pool.query('SELECT status, is_verified, verified_by, verified_at, published_at FROM opportunities WHERE id = $1', [id])).rows[0];
+  before(async () => { await pool.query('TRUNCATE opportunities RESTART IDENTITY CASCADE'); });
+
+  test('an unverified listing cannot be published from any starting status', async () => {
+    const id = await create();
+    for (const prep of [null, 'review']) {
+      if (prep) await P(id, prep);
+      const r = await P(id, 'publish');
+      assert.equal(r.status, 409); assert.match(r.body.message, /verified by an administrator/);
+    }
+    // archived and expired listings are also blocked
+    await P(id, 'archive'); assert.equal((await P(id, 'publish')).status, 409);
+    const exp = await seed({ status: 'expired', verified: false });
+    assert.equal((await P(exp, 'publish')).status, 409);
+    assert.equal((await call('GET', `/api/opportunities/${exp}`)).status, 404);   // unverified is hidden even when expired
+    const s = await state(id);
+    assert.equal(s.status, 'archived'); assert.equal(s.published_at, null);
+    assert.equal((await call('GET', `/api/opportunities/${id}`)).status, 404);
+  });
+
+  test('the database itself refuses a published unverified listing', async () => {
+    await assert.rejects(() => pool.query(`INSERT INTO opportunities (title, organisation, description, category, application_url, status, published_at, is_verified)
+      VALUES ('x','y','z','job','https://x.example','published', NOW(), FALSE)`), /opp_published_verified_chk/);
+    const id = await create();
+    await assert.rejects(() => pool.query(`UPDATE opportunities SET status = 'published', published_at = NOW() WHERE id = $1`, [id]), /opp_published_verified_chk/);
+  });
+
+  test('verify then publish works for public and registered only listings; both appear', async () => {
+    const pub = await create({ title: 'Public Verified' });
+    const reg = await create({ title: 'Registered Verified', visibility: 'registered' });
+    for (const id of [pub, reg]) {
+      assert.equal((await P(id, 'verify', { notes: 'Checked on official site' })).status, 200);
+      assert.equal((await P(id, 'publish')).status, 200);
+    }
+    const anon = await call('GET', '/api/opportunities');
+    const titles = anon.body.opportunities.map(o => o.title);
+    assert.ok(titles.includes('Public Verified') && titles.includes('Registered Verified'));
+    assert.ok(anon.body.opportunities.every(o => o.is_verified === true));
+    const lockedDetail = await call('GET', `/api/opportunities/${reg}`);
+    assert.equal(lockedDetail.body.opportunity.locked, true);
+    assert.equal('application_url' in lockedDetail.body.opportunity, false);
+  });
+
+  test('every verification decision is written to the history with actor, notes and what was checked', async () => {
+    const id = await create({ title: 'History One' });
+    await P(id, 'verify', { notes: 'First check' });
+    await P(id, 'verify', { verified: false, notes: 'Reopened for a recheck' });
+    await P(id, 'verify', { notes: 'Second check' });
+    const h = await history(id);
+    assert.deepEqual(h.map(x => x.action), ['verified', 'unverified', 'verified']);
+    assert.equal(h[0].notes, 'Second check'); assert.equal(h[2].notes, 'First check');
+    assert.equal(h[0].actor_name, 'Admin');
+    assert.equal(h[0].organisation_snapshot, 'Delta Org'); assert.equal(h[0].application_url_snapshot, 'https://delta.example/apply');
+  });
+
+  test('removing verification from a published listing unpublishes it and needs a reason', async () => {
+    const id = await create({ title: 'Pulled Down' });
+    await P(id, 'verify', { notes: 'Checked' }); await P(id, 'publish');
+    assert.equal((await call('GET', `/api/opportunities/${id}`)).status, 200);
+    assert.equal((await P(id, 'verify', { verified: false })).status, 400);           // reason required
+    assert.equal((await call('GET', `/api/opportunities/${id}`)).status, 200);        // unchanged after the refusal
+    const r = await P(id, 'verify', { verified: false, notes: 'Organisation could not be confirmed' });
+    assert.equal(r.status, 200); assert.equal(r.body.unpublished, true);
+    assert.equal((await call('GET', `/api/opportunities/${id}`)).status, 404);
+    const s = await state(id);
+    assert.equal(s.status, 'draft'); assert.equal(s.is_verified, false); assert.equal(s.verified_by, null);
+    assert.equal((await P(id, 'publish')).status, 409);
+    const h = await history(id);
+    assert.deepEqual(h.map(x => x.action), ['unverified', 'verified']);
+    assert.equal(h[0].unpublished, true);
+  });
+
+  test('editing the organisation or application link unpublishes the listing, clears verification and keeps the old record', async () => {
+    for (const [field, value] of [['application_url', 'https://changed.example/apply'], ['organisation', 'Changed Org']]) {
+      const id = await create({ title: `Edit ${field}` });
+      await P(id, 'verify', { notes: 'Checked before edit' }); await P(id, 'publish');
+      const e = await call('PUT', `/api/opportunities/admin/${id}`, { token: adminTok, body: { [field]: value } });
+      assert.equal(e.status, 200); assert.equal(e.body.verification_reset, true); assert.equal(e.body.unpublished, true);
+      assert.equal((await call('GET', `/api/opportunities/${id}`)).status, 404);
+      const s = await state(id);
+      assert.equal(s.status, 'draft'); assert.equal(s.is_verified, false);
+      assert.equal((await P(id, 'publish')).status, 409);
+      const h = await history(id);
+      assert.deepEqual(h.map(x => x.action), ['auto_cleared', 'verified']);
+      assert.equal(h[1].notes, 'Checked before edit');                                // earlier verification preserved
+      assert.equal(h[0].organisation_snapshot === 'Delta Org' || field === 'organisation' ? true : false, true);
+      assert.equal(h[0].unpublished, true);
+      // re-verify and publish again
+      assert.equal((await P(id, 'verify', { notes: 'Rechecked after edit' })).status, 200);
+      assert.equal((await P(id, 'publish')).status, 200);
+      assert.equal((await history(id)).length, 3);
+    }
+  });
+
+  test('editing other fields keeps a published listing verified and live', async () => {
+    const id = await create({ title: 'Stable' });
+    await P(id, 'verify', { notes: 'Checked' }); await P(id, 'publish');
+    const e = await call('PUT', `/api/opportunities/admin/${id}`, { token: adminTok, body: { description: 'New text', deadline: futureDate(40), visibility: 'registered' } });
+    assert.equal(e.body.verification_reset, false); assert.equal(e.body.unpublished, false);
+    assert.equal((await call('GET', `/api/opportunities/${id}`)).status, 200);
+    assert.equal((await history(id)).length, 1);
+  });
+
+  test('unpublish and republish keeps verification without needing to verify again', async () => {
+    const id = await create({ title: 'Round Trip' });
+    await P(id, 'verify', { notes: 'Checked' }); await P(id, 'publish');
+    assert.equal((await P(id, 'unpublish')).status, 200);
+    assert.equal((await state(id)).is_verified, true);
+    assert.equal((await P(id, 'publish')).status, 200);
+    assert.equal((await history(id)).length, 1);
+  });
+
+  test('verification history is append only and admin only', async () => {
+    const id = await create({ title: 'Audit' });
+    await P(id, 'verify', { notes: 'Checked' });
+    await assert.rejects(() => pool.query('UPDATE opportunity_verification_log SET notes = $1 WHERE opportunity_id = $2', ['tampered', id]), /append only/);
+    await assert.rejects(() => pool.query('DELETE FROM opportunity_verification_log WHERE opportunity_id = $1', [id]), /append only/);
+    await assert.rejects(() => pool.query('DELETE FROM opportunities WHERE id = $1', [id]), /foreign key|violates/);   // history blocks deleting the listing
+    assert.equal((await call('GET', `/api/opportunities/admin/${id}/verification-history`)).status, 401);
+    assert.equal((await call('GET', `/api/opportunities/admin/${id}/verification-history`, { token: userTok })).status, 403);
+    assert.equal((await call('GET', '/api/opportunities/admin/999999/verification-history', { token: adminTok })).status, 404);
+    assert.equal((await history(id)).length, 1);
+  });
+
+  test('the public API never contains an unverified listing, whatever its status history', async () => {
+    const r = await call('GET', '/api/opportunities?include_expired=true&limit=50');
+    assert.ok(r.body.opportunities.length > 0);
+    assert.ok(r.body.opportunities.every(o => o.is_verified === true));
+    const count = (await pool.query(`SELECT COUNT(*)::int n FROM opportunities WHERE status = 'published' AND is_verified = FALSE`)).rows[0].n;
+    assert.equal(count, 0);
   });
 });

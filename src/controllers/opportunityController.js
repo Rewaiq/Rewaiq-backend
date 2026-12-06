@@ -24,6 +24,34 @@ const serverError = (res, err, ctx) => {
   res.status(500).json({ message: 'Something went wrong. Please try again.' });
 };
 
+// Runs fn(client) inside one database transaction.
+const withTx = async (fn) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const out = await fn(client);
+    await client.query('COMMIT');
+    return out;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+};
+
+// Appends to the permanent verification history (append only table, see migration 002).
+const logVerification = (client, { opportunityId, action, actorId, notes, organisation, applicationUrl, unpublished = false }) =>
+  client.query(
+    `INSERT INTO opportunity_verification_log
+       (opportunity_id, action, actor_id, notes, organisation_snapshot, application_url_snapshot, unpublished)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [opportunityId, action, actorId || null, notes || null, organisation, applicationUrl, unpublished]
+  );
+
+class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
+const handleErr = (res, err, ctx) => (err instanceof HttpError ? res.status(err.status).json({ message: err.message }) : serverError(res, err, ctx));
+
 const escapeLike = (s) => s.replace(/[\\%_]/g, '\\$&');
 const intParam = (v, def, min, max) => {
   const n = parseInt(v, 10);
@@ -55,7 +83,8 @@ const listOpportunities = async (req, res) => {
     const params = [];
     const where = [];
     const includeExpired = req.query.include_expired === 'true';
-    where.push(includeExpired ? `o.status IN ('published','expired')` : `o.status = 'published' AND NOT ${IS_EXPIRED}`);
+    // Public visibility requires administrator verification, whatever the status.
+    where.push(includeExpired ? `o.is_verified = TRUE AND o.status IN ('published','expired')` : `o.is_verified = TRUE AND o.status = 'published' AND NOT ${IS_EXPIRED}`);
 
     const { category, compensation_type, work_mode, visibility } = req.query;
     if (category) {
@@ -117,7 +146,7 @@ const getOpportunity = async (req, res) => {
     }
     const r = await pool.query(
       `SELECT ${DETAIL_COLS}, ${savedExpr} AS saved FROM opportunities o
-        WHERE o.id = $1 AND o.status IN ('published','expired')`,
+        WHERE o.id = $1 AND o.is_verified = TRUE AND o.status IN ('published','expired')`,
       params
     );
     if (!r.rows.length) return res.status(404).json({ message: 'Opportunity not found' });
@@ -129,7 +158,7 @@ const getOpportunity = async (req, res) => {
 
 const saveOpportunity = async (req, res) => {
   try {
-    const exists = await pool.query(`SELECT 1 FROM opportunities WHERE id = $1 AND status IN ('published','expired')`, [req.params.id]);
+    const exists = await pool.query(`SELECT 1 FROM opportunities WHERE id = $1 AND is_verified = TRUE AND status IN ('published','expired')`, [req.params.id]);
     if (!exists.rows.length) return res.status(404).json({ message: 'Opportunity not found' });
     await pool.query(
       `INSERT INTO opportunity_saves (user_id, opportunity_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
@@ -154,7 +183,7 @@ const listSaved = async (req, res) => {
     const rows = await pool.query(
       `SELECT ${CARD_COLS}, LEFT(o.description, 220) AS summary, TRUE AS saved
          FROM opportunity_saves s JOIN opportunities o ON o.id = s.opportunity_id
-        WHERE s.user_id = $1 AND o.status IN ('published','expired')
+        WHERE s.user_id = $1 AND o.is_verified = TRUE AND o.status IN ('published','expired')
         ORDER BY s.created_at DESC LIMIT $2 OFFSET $3`,
       [req.user.id, limit, (page - 1) * limit]
     );
@@ -168,7 +197,7 @@ const reportOpportunity = async (req, res) => {
   try {
     const { errors, data } = validateReport(req.body);
     if (errors.length) return res.status(400).json({ message: errors[0], errors });
-    const exists = await pool.query(`SELECT 1 FROM opportunities WHERE id = $1 AND status IN ('published','expired')`, [req.params.id]);
+    const exists = await pool.query(`SELECT 1 FROM opportunities WHERE id = $1 AND is_verified = TRUE AND status IN ('published','expired')`, [req.params.id]);
     if (!exists.rows.length) return res.status(404).json({ message: 'Opportunity not found' });
     const r = await pool.query(
       `INSERT INTO opportunity_reports (opportunity_id, reporter_id, reason, details)
@@ -244,25 +273,35 @@ const adminUpdate = async (req, res) => {
     const { errors, data } = validateOpportunity(req.body, { partial: true });
     if (errors.length) return res.status(400).json({ message: errors[0], errors });
     if (!Object.keys(data).length) return res.status(400).json({ message: 'No valid fields to update' });
-    const cur = await pool.query('SELECT organisation, application_url, is_verified FROM opportunities WHERE id = $1', [req.params.id]);
-    if (!cur.rows.length) return res.status(404).json({ message: 'Opportunity not found' });
 
-    // Trust: changing who runs it or where to apply invalidates an earlier verification.
-    const c = cur.rows[0];
-    const sets = Object.keys(data).map((k, i) => `${k} = $${i + 1}`);
-    const vals = Object.keys(data).map(k => data[k]);
-    let verificationReset = false;
-    if (c.is_verified && ((data.organisation && data.organisation !== c.organisation) ||
-                          (data.application_url && data.application_url !== c.application_url))) {
-      sets.push('is_verified = FALSE', 'verified_by = NULL', 'verified_at = NULL',
-        `verification_notes = 'Verification cleared automatically after the organisation or application link was edited.'`);
-      verificationReset = true;
-    }
-    sets.push('updated_at = NOW()');
-    vals.push(req.params.id);
-    await pool.query(`UPDATE opportunities SET ${sets.join(', ')} WHERE id = $${vals.length}`, vals);
-    res.json({ message: 'Opportunity updated', verification_reset: verificationReset });
-  } catch (err) { serverError(res, err, 'admin update'); }
+    const result = await withTx(async (c) => {
+      const cur = await c.query('SELECT organisation, application_url, is_verified, status FROM opportunities WHERE id = $1 FOR UPDATE', [req.params.id]);
+      if (!cur.rows.length) throw new HttpError(404, 'Opportunity not found');
+      const row = cur.rows[0];
+      const sets = Object.keys(data).map((k, i) => `${k} = $${i + 1}`);
+      const vals = Object.keys(data).map(k => data[k]);
+
+      // Trust: changing who runs it or where to apply invalidates the earlier verification.
+      // The listing is pulled from publication, and the old verification stays in the history log.
+      const changed = row.is_verified && ((data.organisation && data.organisation !== row.organisation) ||
+                                          (data.application_url && data.application_url !== row.application_url));
+      let unpublished = false;
+      if (changed) {
+        sets.push('is_verified = FALSE', 'verified_by = NULL', 'verified_at = NULL');
+        if (row.status === 'published') { sets.push(`status = 'draft'`); unpublished = true; }
+        await logVerification(c, {
+          opportunityId: req.params.id, action: 'auto_cleared', actorId: req.user.id,
+          notes: 'Verification cleared automatically because the organisation or application link was edited.',
+          organisation: row.organisation, applicationUrl: row.application_url, unpublished,
+        });
+      }
+      sets.push('updated_at = NOW()');
+      vals.push(req.params.id);
+      await c.query(`UPDATE opportunities SET ${sets.join(', ')} WHERE id = $${vals.length}`, vals);
+      return { verification_reset: !!changed, unpublished };
+    });
+    res.json({ message: 'Opportunity updated', ...result });
+  } catch (err) { handleErr(res, err, 'admin update'); }
 };
 
 // Allowed status transitions. Publishing is only possible through the admin sub router.
@@ -278,47 +317,84 @@ const TRANSITIONS = {
 const transition = (action) => async (req, res) => {
   const t = TRANSITIONS[action];
   try {
-    const cur = await pool.query(
-      `SELECT status, deadline < ${TODAY} AS deadline_passed FROM opportunities o WHERE o.id = $1`, [req.params.id]);
-    if (!cur.rows.length) return res.status(404).json({ message: 'Opportunity not found' });
-    const row = cur.rows[0];
-    if (!t.from.includes(row.status)) {
-      return res.status(409).json({ message: `Cannot ${action} a listing that is ${row.status}` });
-    }
-    if (action === 'publish' && row.deadline_passed) {
-      return res.status(400).json({ message: 'The application deadline has already passed. Update the deadline before publishing.' });
-    }
-    let reason = null;
-    if (action === 'reject') {
-      reason = clean(req.body?.reason);
-      if (!reason || typeof reason !== 'string' || reason.length > 1000) {
-        return res.status(400).json({ message: 'A rejection reason (max 1000 characters) is required' });
+    const out = await withTx(async (c) => {
+      const cur = await c.query(
+        `SELECT status, is_verified, deadline < ${TODAY} AS deadline_passed FROM opportunities o WHERE o.id = $1 FOR UPDATE`, [req.params.id]);
+      if (!cur.rows.length) throw new HttpError(404, 'Opportunity not found');
+      const row = cur.rows[0];
+      if (!t.from.includes(row.status)) throw new HttpError(409, `Cannot ${action} a listing that is ${row.status}`);
+      if (action === 'publish') {
+        // Rule: only an administrator verified listing may be published.
+        if (!row.is_verified) throw new HttpError(409, 'This listing must be verified by an administrator before it can be published. Verify it first.');
+        if (row.deadline_passed) throw new HttpError(400, 'The application deadline has already passed. Update the deadline before publishing.');
       }
-    }
-    const publishSql = action === 'publish' ? ', published_at = COALESCE(published_at, NOW()), rejection_reason = NULL' : '';
-    const rejectSql = action === 'reject' ? ', rejection_reason = $3' : '';
-    const params = [t.to, req.params.id];
-    if (action === 'reject') params.push(reason);
-    await pool.query(
-      `UPDATE opportunities SET status = $1, updated_at = NOW()${publishSql}${rejectSql} WHERE id = $2`, params);
-    res.json({ message: `Opportunity ${t.to}`, status: t.to });
-  } catch (err) { serverError(res, err, `admin ${action}`); }
+      let reason = null;
+      if (action === 'reject') {
+        reason = clean(req.body?.reason);
+        if (!reason || typeof reason !== 'string' || reason.length > 1000) throw new HttpError(400, 'A rejection reason (max 1000 characters) is required');
+      }
+      const publishSql = action === 'publish' ? ', published_at = COALESCE(published_at, NOW()), rejection_reason = NULL' : '';
+      const rejectSql = action === 'reject' ? ', rejection_reason = $3' : '';
+      const params = [t.to, req.params.id];
+      if (action === 'reject') params.push(reason);
+      await c.query(`UPDATE opportunities SET status = $1, updated_at = NOW()${publishSql}${rejectSql} WHERE id = $2`, params);
+      return t.to;
+    });
+    res.json({ message: `Opportunity ${out}`, status: out });
+  } catch (err) { handleErr(res, err, `admin ${action}`); }
 };
 
 const adminVerify = async (req, res) => {
   try {
     const verified = req.body?.verified !== false; // default: verify
     const notes = clean(req.body?.notes);
-    if (verified && (!notes || typeof notes !== 'string')) {
-      return res.status(400).json({ message: 'Verification notes are required: describe what you checked (for example, confirmed on the official site)' });
+    if (!notes || typeof notes !== 'string') {
+      return res.status(400).json({ message: verified
+        ? 'Verification notes are required: describe what you checked (for example, confirmed on the official site)'
+        : 'A reason is required when removing verification' });
     }
-    if (notes && notes.length > 1000) return res.status(400).json({ message: 'notes must be at most 1000 characters' });
-    const r = verified
-      ? await pool.query(`UPDATE opportunities SET is_verified = TRUE, verified_by = $1, verified_at = NOW(), verification_notes = $2, updated_at = NOW() WHERE id = $3 RETURNING id`, [req.user.id, notes, req.params.id])
-      : await pool.query(`UPDATE opportunities SET is_verified = FALSE, verified_by = NULL, verified_at = NULL, verification_notes = $1, updated_at = NOW() WHERE id = $2 RETURNING id`, [notes || null, req.params.id]);
-    if (!r.rows.length) return res.status(404).json({ message: 'Opportunity not found' });
-    res.json({ message: verified ? 'Listing marked as verified' : 'Verification removed', is_verified: verified });
-  } catch (err) { serverError(res, err, 'admin verify'); }
+    if (notes.length > 1000) return res.status(400).json({ message: 'notes must be at most 1000 characters' });
+
+    const out = await withTx(async (c) => {
+      const cur = await c.query('SELECT organisation, application_url, status, is_verified FROM opportunities WHERE id = $1 FOR UPDATE', [req.params.id]);
+      if (!cur.rows.length) throw new HttpError(404, 'Opportunity not found');
+      const row = cur.rows[0];
+      let unpublished = false;
+      if (verified) {
+        await c.query(
+          `UPDATE opportunities SET is_verified = TRUE, verified_by = $1, verified_at = NOW(), verification_notes = $2, updated_at = NOW() WHERE id = $3`,
+          [req.user.id, notes, req.params.id]);
+      } else {
+        unpublished = row.status === 'published'; // an unverified listing must not stay published
+        await c.query(
+          `UPDATE opportunities SET is_verified = FALSE, verified_by = NULL, verified_at = NULL, verification_notes = $1,
+                  status = CASE WHEN status = 'published' THEN 'draft' ELSE status END, updated_at = NOW() WHERE id = $2`,
+          [notes, req.params.id]);
+      }
+      await logVerification(c, {
+        opportunityId: req.params.id, action: verified ? 'verified' : 'unverified', actorId: req.user.id,
+        notes, organisation: row.organisation, applicationUrl: row.application_url, unpublished,
+      });
+      return { unpublished };
+    });
+    res.json({
+      message: verified ? 'Listing marked as verified' : (out.unpublished ? 'Verification removed and the listing was unpublished' : 'Verification removed'),
+      is_verified: verified, unpublished: out.unpublished,
+    });
+  } catch (err) { handleErr(res, err, 'admin verify'); }
+};
+
+const adminVerificationHistory = async (req, res) => {
+  try {
+    const exists = await pool.query('SELECT 1 FROM opportunities WHERE id = $1', [req.params.id]);
+    if (!exists.rows.length) return res.status(404).json({ message: 'Opportunity not found' });
+    const r = await pool.query(
+      `SELECT l.id, l.action, l.notes, l.organisation_snapshot, l.application_url_snapshot, l.unpublished, l.created_at,
+              u.full_name AS actor_name
+         FROM opportunity_verification_log l LEFT JOIN users u ON u.id = l.actor_id
+        WHERE l.opportunity_id = $1 ORDER BY l.created_at DESC, l.id DESC`, [req.params.id]);
+    res.json({ history: r.rows });
+  } catch (err) { serverError(res, err, 'admin verification history'); }
 };
 
 const adminExpireOverdue = async (req, res) => {
@@ -373,7 +449,7 @@ const adminUpdateReport = async (req, res) => {
 
 module.exports = {
   listOpportunities, getOpportunity, saveOpportunity, unsaveOpportunity, listSaved, reportOpportunity,
-  adminList, adminGet, adminCreate, adminUpdate, adminVerify, adminExpireOverdue, adminUploadImage,
+  adminList, adminGet, adminCreate, adminUpdate, adminVerify, adminVerificationHistory, adminExpireOverdue, adminUploadImage,
   adminListReports, adminUpdateReport,
   adminReview: transition('review'), adminPublish: transition('publish'), adminUnpublish: transition('unpublish'),
   adminArchive: transition('archive'), adminExpire: transition('expire'), adminReject: transition('reject'),
