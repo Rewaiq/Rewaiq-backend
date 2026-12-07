@@ -11,6 +11,7 @@ const {
 } = require('../controllers/taskController');
 
 const { protect } = require('../middleware/auth');
+const requireAdmin = require('../middleware/requireAdmin');
 
 // =========================================================
 // SPECIFIC & COLLECTION ROUTES (MUST BE BEFORE /:id)
@@ -23,7 +24,7 @@ router.get('/', protect, getAllTasks);
 router.get('/my-tasks', protect, getMyTasks);
 
 // Create task (Admin)
-router.post('/create', protect, createTask);
+router.post('/create', protect, requireAdmin, createTask);
 
 // Format 1: POST /api/tasks/complete (task_id in body)
 router.post('/complete', protect, completeTask);
@@ -42,7 +43,7 @@ router.post('/:id/complete', protect, (req, res, next) => {
 });
 
 // Admin approval: PUT /api/tasks/:completion_id/approve
-router.put('/:completion_id/approve', protect, approveTask);
+router.put('/:completion_id/approve', protect, requireAdmin, approveTask);
 
 // Single task fetch
 router.get('/:id', protect, getTask);

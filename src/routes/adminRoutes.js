@@ -15,6 +15,10 @@ const {
 } = require('../controllers/adminController');
 
 const { protect } = require('../middleware/auth');
+const requireAdmin = require('../middleware/requireAdmin');
+
+// Every route in this file is administrator only. Role is read from the database by requireAdmin.
+router.use(protect, requireAdmin);
 
 router.get('/stats', protect, getDashboardStats);
 router.get('/users', protect, getAllUsers);

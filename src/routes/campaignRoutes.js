@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const pool = require('../config/db');
 const { protect } = require('../middleware/auth');
+const requireAdmin = require('../middleware/requireAdmin');
 const https = require('https');
 
 router.post('/submit', async (req, res) => {
@@ -40,7 +41,7 @@ router.post('/submit', async (req, res) => {
   }
 });
 
-router.get('/all', protect, async (req, res) => {
+router.get('/all', protect, requireAdmin, async (req, res) => {
   try {
     const campaigns = await pool.query(
       'SELECT * FROM campaign_requests ORDER BY created_at DESC'
@@ -51,7 +52,7 @@ router.get('/all', protect, async (req, res) => {
   }
 });
 
-router.post('/approve/:id', protect, async (req, res) => {
+router.post('/approve/:id', protect, requireAdmin, async (req, res) => {
   const { id } = req.params;
   try {
     const result = await pool.query('SELECT * FROM campaign_requests WHERE id = $1', [id]);
@@ -74,7 +75,7 @@ router.post('/approve/:id', protect, async (req, res) => {
   }
 });
 
-router.post('/reject/:id', protect, async (req, res) => {
+router.post('/reject/:id', protect, requireAdmin, async (req, res) => {
   const { id } = req.params;
   const { reason } = req.body;
   try {
