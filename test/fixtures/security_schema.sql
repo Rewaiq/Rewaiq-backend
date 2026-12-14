@@ -28,3 +28,8 @@ CREATE TABLE activity_logs (id SERIAL PRIMARY KEY, user_id INTEGER, action TEXT,
 CREATE TABLE stream_sessions (id SERIAL PRIMARY KEY, user_id INTEGER REFERENCES users(id), status VARCHAR(20), created_at TIMESTAMP DEFAULT NOW());
 CREATE TABLE platform_stats (date DATE PRIMARY KEY, total_users INT, total_streams INT, total_coins_earned NUMERIC);
 CREATE TABLE referrals (id SERIAL PRIMARY KEY, referrer_id INTEGER REFERENCES users(id), referred_id INTEGER REFERENCES users(id), coins_awarded INTEGER DEFAULT 0, status VARCHAR(20) DEFAULT 'pending', created_at TIMESTAMP DEFAULT NOW());
+-- Columns and tables used by the authentication flow (maintenance mode tests).
+ALTER TABLE users ADD COLUMN registration_ip VARCHAR(64), ADD COLUMN last_login_ip VARCHAR(64),
+  ADD COLUMN updated_at TIMESTAMP, ADD COLUMN referral_count INTEGER DEFAULT 0;
+CREATE TABLE login_attempts (id SERIAL PRIMARY KEY, email TEXT, ip_address VARCHAR(64), success BOOLEAN, created_at TIMESTAMP DEFAULT NOW());
+CREATE TABLE otp_codes (id SERIAL PRIMARY KEY, email TEXT, otp VARCHAR(10), expires_at TIMESTAMP, used BOOLEAN DEFAULT FALSE, created_at TIMESTAMP DEFAULT NOW());

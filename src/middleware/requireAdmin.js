@@ -1,12 +1,16 @@
 const pool = require('../config/db');
 
 // Use the database role rather than trusting a role claim supplied by a client.
+const isAdmin = async (userId) => {
+  const result = await pool.query('SELECT role FROM users WHERE id = $1', [userId]);
+  return result.rows[0]?.role === 'admin';
+};
+
 const requireAdmin = async (req, res, next) => {
   try {
     const userId = req.user?.id;
     if (!userId) return res.status(401).json({ message: 'Unauthorized' });
-    const result = await pool.query('SELECT role FROM users WHERE id = $1', [userId]);
-    if (!result.rows.length || result.rows[0].role !== 'admin') {
+    if (!(await isAdmin(userId))) {
       return res.status(403).json({ message: 'Admin access required' });
     }
     next();
@@ -16,3 +20,4 @@ const requireAdmin = async (req, res, next) => {
   }
 };
 module.exports = requireAdmin;
+module.exports.isAdmin = isAdmin;

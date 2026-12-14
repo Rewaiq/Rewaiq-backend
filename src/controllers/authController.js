@@ -3,6 +3,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const { sendOTP, sendWelcome } = require('../config/email');
+const { isMaintenanceEnabled, sendMaintenance } = require('../middleware/maintenance');
 
 const REFERRAL_REWARD_COINS = 100;
 const WELCOME_BONUS_COINS = 10;
@@ -417,6 +418,12 @@ const login = async (req, res) => {
       return res.status(400).json({
         message: 'Please verify your email first'
       });
+    }
+
+    // Only after the password is proven, so this reveals nothing to a guesser.
+    // No token is issued and nothing is written for ordinary users.
+    if (isMaintenanceEnabled() && user.rows[0].role !== 'admin') {
+      return sendMaintenance(res);
     }
 
     // Record successful login

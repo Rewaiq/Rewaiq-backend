@@ -2,6 +2,7 @@ const passport = require('passport');
 const GoogleStrategy = require('passport-google-oauth20').Strategy;
 const pool = require('./db');
 const crypto = require('crypto');
+const { isMaintenanceEnabled } = require('../middleware/maintenance');
 require('dotenv').config();
 
 const generateReferralCode = () => {
@@ -21,6 +22,12 @@ async (accessToken, refreshToken, profile, done) => {
 
     // Check if user exists
     let user = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
+
+    // During maintenance only existing administrators may sign in, and no
+    // account is created or changed for anyone else.
+    if (isMaintenanceEnabled() && user.rows[0]?.role !== 'admin') {
+      return done(null, false);
+    }
 
     if (user.rows.length > 0) {
       // Update google_id if not set

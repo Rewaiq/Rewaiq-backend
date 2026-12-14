@@ -26,6 +26,7 @@ const emailRoutes = require('./routes/emailRoutes');
 const ipBlockMiddleware = require('./middleware/ipBlock');
 const activityLogger = require('./middleware/activityLogger'); // <-- Added
 const campaignRoutes = require('./routes/campaignRoutes');
+const { isMaintenanceEnabled, maintenanceGate, maintenanceStatus } = require('./middleware/maintenance');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -34,6 +35,8 @@ app.use(ipBlockMiddleware);
 app.use('/api/webhooks', webhookRoutes);
 app.use(helmet());
 app.use(cors());
+// Before the activity logger and rate limiter: the frontend polls this.
+app.get('/api/status', maintenanceStatus);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -44,6 +47,9 @@ app.use(session({ secret: process.env.SESSION_SECRET, resave: false, saveUniniti
 app.use(passport.initialize());
 app.use(passport.session());
 app.use('/api/', apiLimiter);
+// Must stay above every router below.
+app.use(maintenanceGate);
+if (isMaintenanceEnabled()) console.log('Maintenance mode is ON: only administrators can use the API.');
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/promo', promoRoutes);
 app.use('/api/artist', artistRoutes);

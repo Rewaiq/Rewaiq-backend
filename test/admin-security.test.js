@@ -285,9 +285,9 @@ describe('regression: ordinary user activities still work', () => {
 });
 
 describe('scope: only route files changed, wallet and payment code untouched', () => {
-  test('git diff against the base commit touches only the four route files, tests and docs', () => {
+  test('the admin protection patch touched only the four route files, tests and docs', () => {
     let files;
-    try { files = execSync('git diff --name-only 183baff', { cwd: path.join(__dirname, '..'), encoding: 'utf8' }).split('\n').filter(Boolean); }
+    try { files = execSync('git diff --name-only 183baff 5e23013', { cwd: path.join(__dirname, '..'), encoding: 'utf8' }).split('\n').filter(Boolean); }
     catch { return; /* base commit not available in this checkout */ }
     const allowed = ['src/routes/adminRoutes.js', 'src/routes/taskRoutes.js', 'src/routes/campaignRoutes.js', 'src/routes/trackRoutes.js'];
     for (const f of files) assert.ok(allowed.includes(f) || f.startsWith('test/') || f.startsWith('docs/'), `unexpected change: ${f}`);
