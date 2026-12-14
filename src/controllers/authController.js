@@ -116,7 +116,8 @@ const register = async (req, res) => {
         phone || null,
         myReferralCode,
         referredBy,
-        role || 'user',
+        // Never trust a client supplied role. Public sign up can only create these two.
+        role === 'artist' ? 'artist' : 'user',
         clientIp
       ]
     );
