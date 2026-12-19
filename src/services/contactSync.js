@@ -52,7 +52,11 @@ const processContactSync = async (job) => {
   if (!user.is_email_verified) return { outcome: 'skipped_unverified' };
 
   const email = String(user.email).trim().toLowerCase();
-  const applyConsent = job.payload?.apply_consent === true;
+  // Subscription state is written only for an explicit consent change, or for the activation job of
+  // someone who ticked the signup box (that tick is renewed consent, even for an older unsubscribed contact).
+  // An unticked signup never writes it, so an old unsubscribe is never undone by registering.
+  const ticked = String(job.dedupe_key || '').endsWith(':activation') && user.marketing_opt_in === true;
+  const applyConsent = job.payload?.apply_consent === true || ticked;
   const properties = buildProperties(user, job.payload?.source);
   const names = splitName(user.full_name);
   const patchBody = { ...names, properties, ...(applyConsent ? { unsubscribed: !user.marketing_opt_in } : {}) };

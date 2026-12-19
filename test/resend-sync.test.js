@@ -184,7 +184,7 @@ describe('registration, verification and contact sync', () => {
 
   test('an existing contact is updated, not duplicated, and its subscription state is untouched', async () => {
     contacts.set('old@example.com', { id: 'ct_old', email: 'old@example.com', unsubscribed: true, segments: [{ id: 'general' }] });
-    await signup('Old Waitlister', 'old@example.com', { marketing_consent: true });
+    await signup('Old Waitlister', 'old@example.com');
     await drain();
     assert.equal(contacts.size, 1);
     const c = contacts.get('old@example.com');
@@ -441,6 +441,100 @@ describe('marketing consent and unsubscribes', () => {
     await call('PUT', '/api/profile/marketing', { token, body: { opt_in: true } });
     await drain();
     assert.equal(contacts.get('back@example.com').unsubscribed, false);
+  });
+});
+
+describe('review probes', () => {
+  const googleProfile = (name, email) => ({ id: 'g-' + email, displayName: name, emails: [{ value: email }] });
+  const runGoogle = (profile) => new Promise((resolve, reject) => {
+    require('../src/config/passport')._strategy('google')._verify('at', 'rt', profile, (err, user) => (err ? reject(err) : resolve(user)));
+  });
+  const adminToken = async () => {
+    const r = await pool.query(`INSERT INTO users (full_name,email,password,role,is_email_verified) VALUES ('Boss','boss@test.local','x','admin',true) RETURNING id`);
+    return jwt.sign({ id: r.rows[0].id }, 'test-secret');
+  };
+
+  test('the real Google callback creates a verified user and queues one sync and one alert', async () => {
+    const user = await runGoogle(googleProfile('Goo Gle', 'Goo@Example.com'));
+    assert.ok(user && user.id);
+    assert.equal((await jobs('contact_sync')).length, 1); assert.equal((await jobs('admin_notify')).length, 1);
+    await runGoogle(googleProfile('Goo Gle', 'Goo@Example.com')); // signing in again must not queue more
+    assert.equal((await jobs('contact_sync')).length, 1);
+    await drain();
+    const c = contacts.get('goo@example.com');
+    assert.equal(c.properties.signup_source, 'google'); assert.equal(c.unsubscribed, true);
+    assert.equal(alerts().length, 1);
+  });
+
+  test('Google signup still succeeds if the outbox table is missing', async () => {
+    await pool.query('ALTER TABLE integration_outbox RENAME TO integration_outbox_x');
+    try { assert.ok((await runGoogle(googleProfile('No Outbox', 'nobox@example.com'))).id); }
+    finally { await pool.query('ALTER TABLE integration_outbox_x RENAME TO integration_outbox'); }
+  });
+
+  test('during maintenance a new Google user is refused and nothing is queued', async () => {
+    process.env.MAINTENANCE_MODE = 'true';
+    try { assert.equal(await runGoogle(googleProfile('Blocked', 'blocked@example.com')), false); }
+    finally { process.env.MAINTENANCE_MODE = 'false'; }
+    assert.equal((await pool.query('SELECT COUNT(*)::int n FROM users')).rows[0].n, 0);
+  });
+
+  test('maintenance blocks visitors from registering, but an admin token can run the whole signup flow', async () => {
+    const admin = await adminToken();
+    process.env.MAINTENANCE_MODE = 'true';
+    try {
+      assert.equal((await register('Visitor', 'visitor@example.com')).status, 503);
+      const r = await call('POST', '/api/auth/register', { token: admin, body: { full_name: 'Maint Test', email: 'maint@example.com', password: 'Correct-horse-1' } });
+      assert.equal(r.status, 201);
+      const otp = (await pool.query(`SELECT otp FROM otp_codes WHERE email = 'maint@example.com'`)).rows[0].otp;
+      assert.equal((await call('POST', '/api/auth/verify-otp', { token: admin, body: { email: 'maint@example.com', otp } })).status, 200);
+      await drain(); // the worker is not an HTTP request, so the gate never applies to it
+      assert.ok(contacts.has('maint@example.com')); assert.equal(alerts().length, 1);
+    } finally { process.env.MAINTENANCE_MODE = 'false'; }
+  });
+
+  test('webhook: a validly signed but old message is rejected, and a replay inside the window changes nothing more', async () => {
+    const id = await signup('Replay', 'replay@example.com', { marketing_consent: true });
+    const payload = JSON.stringify({ type: 'contact.updated', data: { email: 'replay@example.com', unsubscribed: true } });
+    const stale = new Date(Date.now() - 10 * 60 * 1000);
+    const wh = new Webhook(process.env.RESEND_WEBHOOK_SECRET);
+    const post = (msgId, ts, body) => fetch(base + '/api/webhooks/resend', { method: 'POST', headers: { 'Content-Type': 'application/json', 'svix-id': msgId, 'svix-timestamp': String(Math.floor(ts.getTime() / 1000)), 'svix-signature': wh.sign(msgId, ts, body) }, body });
+    assert.equal((await post('old1', stale, payload)).status, 401);
+    assert.equal((await userRow(id)).marketing_opt_in, true);
+    const now = new Date();
+    assert.equal((await post('new1', now, payload)).status, 200);
+    assert.equal((await post('new1', now, payload)).status, 200);
+    assert.equal((await pool.query(`SELECT COUNT(*)::int n FROM marketing_consent_events WHERE user_id=$1 AND event='opt_out'`, [id])).rows[0].n, 1);
+  });
+
+  test('password reset never touches the alert queue or its budget', async () => {
+    process.env.ADMIN_NOTIFY_DAILY_BUDGET = '0';
+    await pool.query(`INSERT INTO users (full_name,email,password,is_email_verified) VALUES ('Reset Me','reset@example.com','x',true)`);
+    const r = await call('POST', '/api/auth/forgot-password', { body: { email: 'reset@example.com' } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(emailsSent().length, 1);
+    assert.equal((await pool.query('SELECT COUNT(*)::int n FROM integration_outbox')).rows[0].n, 0);
+  });
+
+  test('a signup tick must reach a contact that was unsubscribed earlier (renewed consent), and the profile must match Resend', async () => {
+    contacts.set('again@example.com', { id: 'ct_again', email: 'again@example.com', unsubscribed: true, segments: [{ id: 'general' }] });
+    await signup('Again Person', 'again@example.com', { marketing_consent: true });
+    await drain();
+    assert.equal(contacts.get('again@example.com').unsubscribed, false);
+  });
+
+  test('a signup without a tick never resubscribes an old unsubscribed contact', async () => {
+    contacts.set('quiet@example.com', { id: 'ct_quiet', email: 'quiet@example.com', unsubscribed: true, segments: [] });
+    await signup('Quiet Person', 'quiet@example.com');
+    await drain();
+    assert.equal(contacts.get('quiet@example.com').unsubscribed, true);
+  });
+
+  test('the migration can be applied a second time without error or data loss', async () => {
+    const id = await signup('Twice', 'twice@example.com', { marketing_consent: true });
+    await pool.query(fs.readFileSync(path.join(__dirname, '../docs/resend-sync/001_resend_sync.sql'), 'utf8'));
+    assert.equal((await userRow(id)).marketing_opt_in, true);
+    assert.equal((await jobs('contact_sync')).length, 1);
   });
 });
 

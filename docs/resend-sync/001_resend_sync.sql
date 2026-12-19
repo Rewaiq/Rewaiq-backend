@@ -36,4 +36,10 @@ CREATE TABLE IF NOT EXISTS integration_outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_due ON integration_outbox (status, next_attempt_at);
 
+/* Supabase exposes public tables through its REST API. These two tables hold user ids and
+   consent history, so lock them to the backend. The backend connects as the table owner
+   (the postgres role), which is not affected by row level security. */
+ALTER TABLE marketing_consent_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE integration_outbox ENABLE ROW LEVEL SECURITY;
+
 COMMIT;
