@@ -124,7 +124,7 @@ const inventory = () => {
 };
 
 const PUBLIC = new Set(['POST /api/auth/login', 'GET /api/auth/google', 'GET /api/auth/google/callback',
-  'GET /api/email/unsubscribe', 'POST /api/webhooks/paystack']);
+  'GET /api/email/unsubscribe', 'POST /api/webhooks/paystack', 'POST /api/webhooks/resend']);
 
 describe('maintenance mode disabled', () => {
   for (const value of [undefined, '', 'false', '0', 'off']) {
@@ -239,6 +239,13 @@ describe('responses and intentional public routes', () => {
   test('the Paystack webhook still reaches its signature check', async () => {
     maintenance(true);
     const r = await call('POST', '/api/webhooks/paystack', { body: {}, headers: { 'x-paystack-signature': 'bad' } });
+    assert.equal(r.status, 401);
+  });
+  test('the Resend webhook still reaches its signature check', async () => {
+    maintenance(true);
+    process.env.RESEND_WEBHOOK_SECRET = 'whsec_' + Buffer.from('maintenance-test-secret').toString('base64');
+    const r = await call('POST', '/api/webhooks/resend', { body: {}, headers: { 'svix-id': 'x', 'svix-timestamp': '1', 'svix-signature': 'v1,bad' } });
+    delete process.env.RESEND_WEBHOOK_SECRET;
     assert.equal(r.status, 401);
   });
 });

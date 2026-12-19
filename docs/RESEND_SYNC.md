@@ -1,0 +1,44 @@
+# Resend contact sync, team alerts and marketing consent
+
+Branch: `feature/resend-sync`. Nothing here runs against production until you approve each step.
+
+## What it does
+- When a user verifies their email (or signs up with Google), two jobs are written to a database outbox in the same transaction: `contact_sync` and `admin_notify`.
+- A background worker (started in `server.js`) sends them to Resend, retrying with backoff. A Resend outage never affects registration or verification.
+- `contact_sync` creates or updates one Resend contact (name, user ID, role, registered_at, marketing_consent, signup_source) and adds it to the "Rewaiq Users" segment.
+- `admin_notify` emails everyone in `REGISTRATION_NOTIFY_EMAILS` once per account (name, email, account ID, UTC and Lagos time).
+- Registration is not consent. The signup checkbox is optional and unticked. Users can change it at Profile (`PUT /api/profile/marketing`).
+- `unsubscribed` is written to Resend only when a contact is first created or when the user explicitly changes consent. Normal syncs never touch it, so existing General or waitlist contacts keep their state and unsubscribed people are never re-added.
+- Unsubscribes made in Resend reach the database through the signed webhook `POST /api/webhooks/resend` (turns consent off only).
+- No backfill: existing users are not synced. No broadcast is ever sent by this code.
+
+## Environment variables (Render)
+| Name | Purpose |
+| --- | --- |
+| RESEND_USERS_SEGMENT_ID | ID of the "Rewaiq Users" segment |
+| REGISTRATION_NOTIFY_EMAILS | Comma separated admin addresses (kept out of the repo) |
+| RESEND_WEBHOOK_SECRET | Signing secret of the Resend webhook (starts with whsec_) |
+| ADMIN_NOTIFY_DAILY_BUDGET | Optional. Max alert emails per UTC day, counted per recipient. Default 30 |
+| OUTBOX_WORKER | Optional. `off` stops the worker (emergency switch) |
+| RESEND_API_BASE | Tests only. Do not set in production |
+
+Until RESEND_USERS_SEGMENT_ID and REGISTRATION_NOTIFY_EMAILS are set, jobs wait safely (no attempts used) and flush once configured.
+
+## Exact production steps (each needs your approval; maintenance stays ON throughout)
+1. Supabase SQL editor: run `docs/resend-sync/001_resend_sync.sql` (additive, safe to repeat). Existing users get marketing_opt_in = false.
+2. Resend, Segments: create "Rewaiq Users" (plan allows 3, 1 used). Copy its ID.
+3. Resend, Contact properties: create `rewaiq_user_id`, `role`, `registered_at`, `marketing_consent`, `signup_source` (type string). `full_name` exists.
+4. Merge `feature/resend-sync` to main (backend and frontend). Deploy backend first.
+5. Render: set RESEND_USERS_SEGMENT_ID, REGISTRATION_NOTIFY_EMAILS, RESEND_WEBHOOK_SECRET (set after step 6, then redeploy), optional ADMIN_NOTIFY_DAILY_BUDGET.
+6. Resend, Webhooks: add endpoint `https://<your-render-backend>/api/webhooks/resend`, event `contact.updated`; copy the signing secret into Render.
+7. Test while maintenance is on: log in as admin, register a throwaway account, check Admin outbox, the three inboxes and the contact in Rewaiq Users.
+8. Reopen the platform only when you decide to.
+
+## Operating it
+- Health: `GET /api/admin/outbox` (admin only) shows counts and failing jobs.
+- Recover dead jobs: `POST /api/admin/outbox/retry` with `{ "id": 12 }` or `{}` for all.
+- SQL: `SELECT kind, status, COUNT(*) FROM integration_outbox GROUP BY 1,2;`
+- Rollback: set OUTBOX_WORKER=off or revert the merge. The migration is additive and can stay.
+
+## Quota note
+The free plan allows 100 emails a day. Each signup costs about 2 (OTP, welcome) plus alerts. OTP and welcome emails are never queued behind alerts or budgeted, but a daily plan upgrade (or SES) is advised before reopening.

@@ -1,6 +1,7 @@
 const passport = require('passport');
 const GoogleStrategy = require('passport-google-oauth20').Strategy;
 const pool = require('./db');
+const { enqueue } = require('../services/outbox');
 const crypto = require('crypto');
 const { isMaintenanceEnabled } = require('../middleware/maintenance');
 require('dotenv').config();
@@ -45,6 +46,15 @@ async (accessToken, refreshToken, profile, done) => {
        VALUES ($1, $2, $3, $4, true, $5) RETURNING *`,
       [full_name, email, google_id, referralCode, 'GOOGLE_AUTH']
     );
+
+    // Google accounts are verified on creation: queue the Resend sync and team alert (best effort).
+    try {
+      const uid = newUser.rows[0].id;
+      await enqueue(pool, { kind: 'contact_sync', userId: uid, dedupeKey: `contact_sync:${uid}:activation`, payload: { source: 'google' } });
+      await enqueue(pool, { kind: 'admin_notify', userId: uid, dedupeKey: `admin_notify:${uid}` });
+    } catch (queueErr) {
+      console.error('Outbox enqueue failed for Google signup:', queueErr.message);
+    }
 
     return done(null, newUser.rows[0]);
   } catch (err) {

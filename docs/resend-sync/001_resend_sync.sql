@@ -1,0 +1,39 @@
+/* Rewaiq Resend sync migration. ADDITIVE ONLY: no table or column is dropped, renamed or rewritten.
+   Safe to run more than once. Run it BEFORE deploying the code that uses it.
+   Existing users get marketing_opt_in = FALSE, meaning no marketing consent. */
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+
+ALTER TABLE users
+  ADD COLUMN IF NOT EXISTS marketing_opt_in BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS marketing_opt_in_updated_at TIMESTAMPTZ;
+
+/* Audit log of every consent change. source is signup, profile or resend_webhook. */
+CREATE TABLE IF NOT EXISTS marketing_consent_events (
+  id BIGSERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  event VARCHAR(10) NOT NULL CHECK (event IN ('opt_in', 'opt_out')),
+  source VARCHAR(30) NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_consent_events_user ON marketing_consent_events (user_id, created_at);
+
+/* Retry queue for Resend work. dedupe_key is unique so the same job can never be queued twice. */
+CREATE TABLE IF NOT EXISTS integration_outbox (
+  id BIGSERIAL PRIMARY KEY,
+  kind VARCHAR(30) NOT NULL,
+  user_id INTEGER REFERENCES users(id),
+  dedupe_key VARCHAR(120) NOT NULL UNIQUE,
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status VARCHAR(12) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'done', 'dead')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  locked_at TIMESTAMPTZ,
+  last_error TEXT,
+  result JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  completed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_due ON integration_outbox (status, next_attempt_at);
+
+COMMIT;

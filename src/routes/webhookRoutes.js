@@ -2,6 +2,8 @@ const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
 const pool = require('../config/db');
+const { Webhook } = require('svix');
+const { setMarketingConsent } = require('../services/consent');
 
 /**
  * Paystack Webhook
@@ -130,6 +132,50 @@ router.post(
       console.error('Webhook error:', err.message);
       // ALWAYS return 200 to prevent Paystack retries flooding your server
       return res.sendStatus(200);
+    }
+  }
+);
+
+/**
+ * Resend webhook (contact.updated). Mirrors an unsubscribe made in Resend into the database,
+ * so Rewaiq never treats an unsubscribed person as opted in. It only ever turns consent OFF,
+ * and never pushes anything back to Resend.
+ * Verified with the Svix signature over the raw body using RESEND_WEBHOOK_SECRET.
+ */
+router.post(
+  '/resend',
+  express.raw({ type: 'application/json' }),
+  async (req, res) => {
+    const secret = process.env.RESEND_WEBHOOK_SECRET;
+    if (!secret) return res.status(503).json({ message: 'Webhook not configured' });
+
+    let event;
+    try {
+      const payload = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : '';
+      new Webhook(secret).verify(payload, {
+        'svix-id': req.headers['svix-id'],
+        'svix-timestamp': req.headers['svix-timestamp'],
+        'svix-signature': req.headers['svix-signature']
+      });
+      // Parse only after the signature is verified over these exact bytes.
+      event = JSON.parse(payload);
+    } catch {
+      return res.status(401).json({ message: 'Invalid signature' });
+    }
+
+    try {
+      const data = event && event.data;
+      if (event && event.type === 'contact.updated' && data && data.unsubscribed === true && typeof data.email === 'string') {
+        const u = await pool.query('SELECT id FROM users WHERE LOWER(email) = $1', [data.email.trim().toLowerCase()]);
+        for (const row of u.rows) {
+          await setMarketingConsent(row.id, false, 'resend_webhook', { push: false });
+        }
+      }
+      return res.sendStatus(200);
+    } catch (err) {
+      console.error('Resend webhook error:', err.message);
+      // 500 so Resend retries the delivery
+      return res.sendStatus(500);
     }
   }
 );
