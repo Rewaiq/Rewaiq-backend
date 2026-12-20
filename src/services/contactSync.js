@@ -1,7 +1,12 @@
 // Keeps one Resend contact per verified Rewaiq user, in the "Rewaiq Users" segment.
-// Subscription state (`unsubscribed`) is written only when the contact is first created or when
-// the user explicitly changed consent (job.payload.apply_consent). Ordinary data syncs never touch it,
-// so an unsubscribed person is never re-subscribed and existing General or waitlist contacts keep their state.
+// Consent policy. Rewaiq's own record (users.marketing_opt_in) decides, and only an explicit signup tick or a later
+// profile opt in ever sets it. An earlier waitlist subscription is NOT consent for Rewaiq marketing.
+//  - No consent: the contact is always written as unsubscribed (new or existing). This only ever moves toward unsubscribed.
+//  - Consent: `unsubscribed: false` is written only at creation, for the activation job of a ticked signup, or after an
+//    explicit consent change. Ordinary data syncs never write it, so nobody is resubscribed by a routine update.
+//  - Anyone in email_unsubscribes stays unsubscribed unless they later opt in from their profile.
+// Note: a Resend unsubscribe applies to the whole contact, so a non consenting waitlist contact stops receiving General
+// broadcasts too until they opt in.
 const pool = require('../config/db');
 const { setMarketingConsent } = require('./consent');
 const resend = require('../config/resendClient');
@@ -96,7 +101,7 @@ const processContactSync = async (job) => {
   const applyConsent = forceUnsubscribed || job.payload?.apply_consent === true || ticked;
   const properties = buildProperties(user, job.payload?.source);
   const names = splitName(user.full_name);
-  const patchBody = { ...names, properties, ...(applyConsent ? { unsubscribed: !user.marketing_opt_in } : {}) };
+  const patchBody = { ...names, properties, ...(applyConsent || !user.marketing_opt_in ? { unsubscribed: !user.marketing_opt_in } : {}) };
 
   let outcome = 'updated';
   try {

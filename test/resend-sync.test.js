@@ -182,17 +182,36 @@ describe('registration, verification and contact sync', () => {
     assert.deepEqual(ev.rows, [{ event: 'opt_in', source: 'signup' }]);
   });
 
-  test('an existing contact is updated, not duplicated, and its subscription state is untouched', async () => {
-    contacts.set('old@example.com', { id: 'ct_old', email: 'old@example.com', unsubscribed: true, segments: [{ id: 'general' }] });
+  test('an existing contact is updated, not duplicated, and a waitlist subscription is not treated as marketing consent', async () => {
+    contacts.set('old@example.com', { id: 'ct_old', email: 'old@example.com', unsubscribed: false, segments: [{ id: 'general' }] });
     await signup('Old Waitlister', 'old@example.com');
     await drain();
     assert.equal(contacts.size, 1);
     const c = contacts.get('old@example.com');
-    assert.equal(c.unsubscribed, true, 'a data sync must not resubscribe');
+    assert.equal(c.unsubscribed, true, 'no Rewaiq consent, so no Rewaiq marketing');
     assert.equal(log.filter((e) => e.method === 'POST' && e.path === '/contacts').length, 0);
     assert.ok(log.some((e) => e.path === '/contacts/old@example.com/segments/seg-users'));
-    assert.ok(!('unsubscribed' in log.find((e) => e.method === 'PATCH').body));
+    assert.ok(c.segments.some((x) => x.id === 'general'), 'existing segment membership is kept');
     assert.equal(c.properties.full_name, 'Old Waitlister');
+    assert.equal(c.properties.marketing_consent, 'false');
+  });
+
+  test('a ticked signup is explicit consent for an existing subscribed contact', async () => {
+    contacts.set('yes@example.com', { id: 'ct_yes', email: 'yes@example.com', unsubscribed: false, segments: [] });
+    await signup('Yes Person', 'yes@example.com', { marketing_consent: true });
+    await drain();
+    assert.equal(contacts.get('yes@example.com').unsubscribed, false);
+    assert.equal(contacts.get('yes@example.com').properties.marketing_consent, 'true');
+  });
+
+  test('a routine data sync for a consenting user never writes unsubscribed false', async () => {
+    const id = await signup('Routine', 'routine@example.com', { marketing_consent: true });
+    await drain();
+    contacts.get('routine@example.com').unsubscribed = true; // unsubscribed in Resend, webhook not yet received
+    await outbox.enqueue(pool, { kind: 'contact_sync', userId: id, dedupeKey: `contact_sync:${id}:routine`, payload: { source: 'email' } });
+    log.length = 0; await drain();
+    assert.equal(contacts.get('routine@example.com').unsubscribed, true);
+    assert.ok(log.every((e) => !(e.body && e.body.unsubscribed === false)));
   });
 
   test('losing a create race falls back to an update', async () => {
@@ -436,7 +455,7 @@ describe('marketing consent and unsubscribes', () => {
     await outbox.enqueue(pool, { kind: 'contact_sync', userId: id, dedupeKey: `contact_sync:${id}:manual`, payload: { source: 'email' } });
     log.length = 0; await drain();
     assert.equal(contacts.get('back@example.com').unsubscribed, true);
-    assert.ok(log.every((e) => !(e.body && 'unsubscribed' in e.body)));
+    assert.ok(log.every((e) => !(e.body && e.body.unsubscribed === false)), 'a routine sync must never write unsubscribed false');
     const token = jwt.sign({ id }, 'test-secret');
     await call('PUT', '/api/profile/marketing', { token, body: { opt_in: true } });
     await drain();

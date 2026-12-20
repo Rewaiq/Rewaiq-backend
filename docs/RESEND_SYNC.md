@@ -8,7 +8,9 @@ Branch: `feature/resend-sync`. Nothing here runs against production until you ap
 - `contact_sync` creates or updates one Resend contact (name, user ID, role, registered_at, marketing_consent, signup_source) and adds it to the "Rewaiq Users" segment.
 - `admin_notify` emails everyone in `REGISTRATION_NOTIFY_EMAILS` once per account (name, email, account ID, UTC and Lagos time).
 - Registration is not consent. The signup checkbox is optional and unticked. Users can change it at Profile (`PUT /api/profile/marketing`).
-- `unsubscribed` is written to Resend only when a contact is first created or when the user explicitly changes consent. Normal syncs never touch it, so existing General or waitlist contacts keep their state and unsubscribed people are never re-added.
+- Consent policy: Rewaiq's own record (`users.marketing_opt_in`) decides. Only an explicit ticked signup box or a later profile opt in sets it. An earlier waitlist subscription is NOT consent for Rewaiq marketing.
+- Users without consent are always written to Resend as unsubscribed, new or existing contacts alike. This only ever moves toward unsubscribed. Because a Resend unsubscribe covers the whole contact, a non consenting waitlist contact also stops receiving General broadcasts until they opt in.
+- Users with consent are written as subscribed only at creation, for the activation job of a ticked signup, or after an explicit consent change. Routine syncs never write `unsubscribed: false`, so nobody is resubscribed by an update.
 - People recorded in the existing `email_unsubscribes` table (waitlist unsubscribe page) stay unsubscribed: the sync forces `unsubscribed: true` for them and records an opt out, unless they later opt in from their profile. The unsubscribe page itself is unchanged.
 - Unsubscribes made in Resend reach the database through the signed webhook `POST /api/webhooks/resend` (turns consent off only).
 - No backfill: existing users are not synced. No broadcast is ever sent by this code.
