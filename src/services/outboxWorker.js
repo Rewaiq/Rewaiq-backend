@@ -1,5 +1,6 @@
 const outbox = require('./outbox');
 const { processContactSync } = require('./contactSync');
+const { processResendUnsubscribe } = require('./resendUnsubscribe');
 const { processAdminNotifyBatch } = require('./adminNotify');
 
 const SPACING_MS = 120; // Resend allows about 10 requests per second
@@ -24,6 +25,7 @@ const runOnce = async (limit = 10) => {
     try {
       let r;
       if (job.kind === 'contact_sync') r = await processContactSync(job);
+      else if (job.kind === 'resend_unsubscribe') r = await processResendUnsubscribe(job);
       else r = { error: Object.assign(new Error(`unknown job kind ${job.kind}`), { retryable: false }) };
       await settle(job, r);
     } catch (err) {

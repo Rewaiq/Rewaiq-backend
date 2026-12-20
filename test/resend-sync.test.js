@@ -630,6 +630,106 @@ describe('existing waitlist unsubscribes and timestamps', () => {
   });
 });
 
+describe('waitlist unsubscribe sync to Resend', () => {
+  before(async () => {
+    await pool.query('CREATE TABLE IF NOT EXISTS email_unsubscribes (email VARCHAR(255) PRIMARY KEY, token VARCHAR(255))');
+    await pool.query('CREATE TABLE IF NOT EXISTS waitlist (id SERIAL PRIMARY KEY, email VARCHAR(255), unsubscribe_token VARCHAR(255))');
+  });
+  beforeEach(async () => { await pool.query('TRUNCATE email_unsubscribes, waitlist'); });
+  const onWaitlist = (email, token) => pool.query('INSERT INTO waitlist (email, unsubscribe_token) VALUES ($1, $2)', [email, token]);
+  const clickUnsubscribe = (token) => fetch(`${base}/api/email/unsubscribe?token=${token}`);
+  const unsubJobs = () => jobs('resend_unsubscribe');
+
+  test('the page still works and the unsubscribe reaches Resend with only unsubscribed true', async () => {
+    await onWaitlist('Mixed@Example.com', 'tokA');
+    contacts.set('mixed@example.com', { id: 'ct_m', email: 'mixed@example.com', unsubscribed: false, segments: [{ id: 'general' }] });
+    const res = await clickUnsubscribe('tokA');
+    assert.equal(res.status, 200); assert.match(await res.text(), /You have been unsubscribed/);
+    assert.equal((await pool.query('SELECT COUNT(*)::int n FROM email_unsubscribes')).rows[0].n, 1);
+    assert.equal((await unsubJobs()).length, 1);
+    await drain();
+    assert.equal(contacts.get('mixed@example.com').unsubscribed, true);
+    const calls = log.filter((e) => e.method === 'PATCH');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].body, { unsubscribed: true });
+    assert.equal(calls[0].path, '/contacts/mixed@example.com');
+    assert.ok(contacts.get('mixed@example.com').segments.some((x) => x.id === 'general'), 'segments untouched');
+    assert.equal((await unsubJobs())[0].status, 'done');
+  });
+
+  test('Resend being down never affects the page, and the job retries until it works', async () => {
+    await onWaitlist('retry@example.com', 'tokB');
+    contacts.set('retry@example.com', { id: 'ct_r', email: 'retry@example.com', unsubscribed: false });
+    overrides.push((e) => e.path.startsWith('/contacts') && { status: 503, name: 'service_unavailable' });
+    assert.equal((await clickUnsubscribe('tokB')).status, 200);
+    await drain();
+    let [job] = await unsubJobs();
+    assert.equal(job.status, 'pending'); assert.equal(job.attempts, 1); assert.equal(contacts.get('retry@example.com').unsubscribed, false);
+    await makeDue(); await drain();
+    [job] = await unsubJobs();
+    assert.equal(job.status, 'done'); assert.equal(contacts.get('retry@example.com').unsubscribed, true);
+  });
+
+  test('an email Resend does not know is not created there', async () => {
+    await onWaitlist('stranger@example.com', 'tokC');
+    await clickUnsubscribe('tokC'); await drain();
+    assert.equal(contacts.size, 0);
+    assert.equal(log.filter((e) => e.method === 'POST' && e.path === '/contacts').length, 0);
+    assert.equal((await unsubJobs())[0].status, 'done');
+  });
+
+  test('nothing the sync sends can resubscribe anyone', async () => {
+    await onWaitlist('stay@example.com', 'tokD');
+    contacts.set('stay@example.com', { id: 'ct_s', email: 'stay@example.com', unsubscribed: true });
+    await clickUnsubscribe('tokD'); await clickUnsubscribe('tokD'); await drain();
+    assert.ok(log.every((e) => !(e.body && e.body.unsubscribed === false)));
+    assert.equal(contacts.get('stay@example.com').unsubscribed, true);
+  });
+
+  test('clicking twice or with an unknown token queues at most one job', async () => {
+    await onWaitlist('twice@example.com', 'tokE');
+    await clickUnsubscribe('tokE'); await clickUnsubscribe('tokE');
+    const unknown = await clickUnsubscribe('nope');
+    assert.equal(unknown.status, 200, 'existing page behaviour is unchanged');
+    assert.equal((await unsubJobs()).length, 1);
+  });
+
+  test('if the queue table is missing the unsubscribe page still records the unsubscribe', async () => {
+    await onWaitlist('noqueue@example.com', 'tokF');
+    await pool.query('ALTER TABLE integration_outbox RENAME TO integration_outbox_x');
+    try {
+      const res = await clickUnsubscribe('tokF');
+      assert.equal(res.status, 200);
+      assert.equal((await pool.query(`SELECT COUNT(*)::int n FROM email_unsubscribes WHERE email = 'noqueue@example.com'`)).rows[0].n, 1);
+    } finally { await pool.query('ALTER TABLE integration_outbox_x RENAME TO integration_outbox'); }
+  });
+
+  test('it works during maintenance, and a missing API key defers the job without losing it', async () => {
+    await onWaitlist('maint@example.com', 'tokG');
+    contacts.set('maint@example.com', { id: 'ct_mt', email: 'maint@example.com', unsubscribed: false });
+    process.env.MAINTENANCE_MODE = 'true';
+    try { assert.equal((await clickUnsubscribe('tokG')).status, 200); } finally { process.env.MAINTENANCE_MODE = 'false'; }
+    const key = process.env.RESEND_API_KEY; delete process.env.RESEND_API_KEY;
+    await drain();
+    process.env.RESEND_API_KEY = key;
+    let [job] = await unsubJobs();
+    assert.equal(job.status, 'pending'); assert.equal(job.attempts, 0);
+    await makeDue(); await drain();
+    assert.equal(contacts.get('maint@example.com').unsubscribed, true);
+  });
+
+  test('a registered user who unsubscribes through the page has consent switched off', async () => {
+    const id = await signup('Both Worlds', 'both@example.com', { marketing_consent: true });
+    await drain();
+    await onWaitlist('both@example.com', 'tokH');
+    await clickUnsubscribe('tokH'); await drain();
+    assert.equal(contacts.get('both@example.com').unsubscribed, true);
+    // Resend then reports the change; the webhook keeps the database in line.
+    await signedWebhook({ type: 'contact.updated', data: { email: 'both@example.com', unsubscribed: true } });
+    assert.equal((await userRow(id)).marketing_opt_in, false);
+  });
+});
+
 describe('contact properties', () => {
   test('only documented fields are sent and API keys never appear in logs or bodies', async () => {
     await signup('Field Check', 'fields@example.com', { marketing_consent: true });
