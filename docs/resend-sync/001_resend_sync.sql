@@ -11,7 +11,7 @@ ALTER TABLE users
 /* Audit log of every consent change. source is signup, profile or resend_webhook. */
 CREATE TABLE IF NOT EXISTS marketing_consent_events (
   id BIGSERIAL PRIMARY KEY,
-  user_id INTEGER NOT NULL REFERENCES users(id),
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   event VARCHAR(10) NOT NULL CHECK (event IN ('opt_in', 'opt_out')),
   source VARCHAR(30) NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -22,7 +22,7 @@ CREATE INDEX IF NOT EXISTS idx_consent_events_user ON marketing_consent_events (
 CREATE TABLE IF NOT EXISTS integration_outbox (
   id BIGSERIAL PRIMARY KEY,
   kind VARCHAR(30) NOT NULL,
-  user_id INTEGER REFERENCES users(id),
+  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
   dedupe_key VARCHAR(120) NOT NULL UNIQUE,
   payload JSONB NOT NULL DEFAULT '{}'::jsonb,
   status VARCHAR(12) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'done', 'dead')),

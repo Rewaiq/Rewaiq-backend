@@ -26,6 +26,7 @@ const sentToday = async () => {
   return r.rows[0].n;
 };
 
+// created_at is stored as UTC without a zone; the query formats it explicitly as UTC so the server timezone never matters.
 const fmtTime = (d) => {
   const date = new Date(d);
   const lagos = date.toLocaleString('en-GB', { timeZone: 'Africa/Lagos', dateStyle: 'medium', timeStyle: 'medium' });
@@ -41,7 +42,7 @@ const digestHtml = (users) => `<div style="font-family:Arial,sans-serif;font-siz
   users.map((u) => `<tr><td style="padding:4px 10px;">${escapeHtml(u.id)}</td><td style="padding:4px 10px;">${escapeHtml(u.full_name)}</td><td style="padding:4px 10px;">${escapeHtml(u.email)}</td><td style="padding:4px 10px;">${escapeHtml(fmtTime(u.created_at))}</td></tr>`).join('')}</table></div>`;
 
 const loadUsers = async (ids) => {
-  const r = await pool.query(`SELECT id, full_name, email, created_at FROM users WHERE id = ANY($1::int[])`, [ids]);
+  const r = await pool.query(`SELECT id, full_name, email, to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at FROM users WHERE id = ANY($1::int[])`, [ids]);
   return new Map(r.rows.map((u) => [u.id, u]));
 };
 

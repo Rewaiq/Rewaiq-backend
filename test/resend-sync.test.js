@@ -538,6 +538,79 @@ describe('review probes', () => {
   });
 });
 
+describe('existing waitlist unsubscribes and timestamps', () => {
+  before(async () => {
+    await pool.query('CREATE TABLE IF NOT EXISTS email_unsubscribes (email VARCHAR(255) PRIMARY KEY, token VARCHAR(255))');
+    await pool.query('CREATE TABLE IF NOT EXISTS waitlist (id SERIAL PRIMARY KEY, email VARCHAR(255), unsubscribe_token VARCHAR(255))');
+  });
+  beforeEach(async () => { await pool.query('TRUNCATE email_unsubscribes, waitlist'); });
+  const unsub = (email) => pool.query('INSERT INTO email_unsubscribes (email, token) VALUES ($1, $2)', [email, 't_' + email]);
+
+  test('a waitlist unsubscriber who registers stays unsubscribed, even if the old contact looks subscribed', async () => {
+    await unsub('Gone@Example.com');
+    contacts.set('gone@example.com', { id: 'ct_gone', email: 'gone@example.com', unsubscribed: false, segments: [{ id: 'general' }] });
+    await signup('Gone Person', 'gone@example.com');
+    await drain();
+    assert.equal(contacts.get('gone@example.com').unsubscribed, true);
+    assert.ok(contacts.get('gone@example.com').segments.some((x) => x.id === 'seg-users'));
+  });
+
+  test('a signup tick does not override a waitlist unsubscribe, and the database is brought in line', async () => {
+    await unsub('tick@example.com');
+    const id = await signup('Tick Person', 'tick@example.com', { marketing_consent: true });
+    await drain();
+    assert.equal(contacts.get('tick@example.com').unsubscribed, true);
+    assert.equal(contacts.get('tick@example.com').properties.marketing_consent, 'false');
+    assert.equal((await userRow(id)).marketing_opt_in, false);
+    const ev = await pool.query('SELECT event, source FROM marketing_consent_events WHERE user_id=$1 ORDER BY id', [id]);
+    assert.deepEqual(ev.rows.at(-1), { event: 'opt_out', source: 'waitlist_unsubscribe' });
+  });
+
+  test('a deliberate opt in from the profile later renews consent and later syncs keep it', async () => {
+    await unsub('renew@example.com');
+    const id = await signup('Renew Person', 'renew@example.com');
+    await drain();
+    assert.equal(contacts.get('renew@example.com').unsubscribed, true);
+    const token = jwt.sign({ id }, 'test-secret');
+    await call('PUT', '/api/profile/marketing', { token, body: { opt_in: true } });
+    await drain();
+    assert.equal(contacts.get('renew@example.com').unsubscribed, false);
+    await outbox.enqueue(pool, { kind: 'contact_sync', userId: id, dedupeKey: `contact_sync:${id}:later`, payload: { source: 'email' } });
+    await drain();
+    assert.equal(contacts.get('renew@example.com').unsubscribed, false, 'a plain data sync must not undo the renewal');
+  });
+
+  test('sync works when email_unsubscribes does not exist', async () => {
+    await pool.query('ALTER TABLE email_unsubscribes RENAME TO email_unsubscribes_x');
+    try { await signup('No Table', 'notable@example.com', { marketing_consent: true }); await drain(); }
+    finally { await pool.query('ALTER TABLE email_unsubscribes_x RENAME TO email_unsubscribes'); }
+    assert.equal(contacts.get('notable@example.com').unsubscribed, false);
+  });
+
+  test('the waitlist unsubscribe page still works, including during maintenance', async () => {
+    await pool.query(`INSERT INTO waitlist (email, unsubscribe_token) VALUES ('w@example.com', 'tok123')`);
+    process.env.MAINTENANCE_MODE = 'true';
+    try {
+      const res = await fetch(base + '/api/email/unsubscribe?token=tok123');
+      assert.equal(res.status, 200);
+    } finally { process.env.MAINTENANCE_MODE = 'false'; }
+    assert.equal((await pool.query(`SELECT email FROM email_unsubscribes`)).rows[0].email, 'w@example.com');
+  });
+
+  test('registered_at and the alert time do not depend on the server timezone', async () => {
+    const saved = process.env.TZ;
+    process.env.TZ = 'Africa/Lagos';
+    try {
+      const r = await pool.query(`INSERT INTO users (full_name,email,password,is_email_verified,created_at) VALUES ('Zone Test','zone@example.com','x',true,'2026-01-01 10:00:00') RETURNING id`);
+      await outbox.enqueue(pool, { kind: 'contact_sync', userId: r.rows[0].id, dedupeKey: 'contact_sync:z', payload: {} });
+      await outbox.enqueue(pool, { kind: 'admin_notify', userId: r.rows[0].id, dedupeKey: 'admin_notify:z' });
+      await drain();
+    } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
+    assert.equal(contacts.get('zone@example.com').properties.registered_at, '2026-01-01T10:00:00Z');
+    assert.match(alerts()[0].body.html, /2026-01-01T10:00:00\.000Z UTC \(01 Jan 2026, 11:00:00 Lagos\)|2026-01-01T10:00:00\.000Z UTC/);
+  });
+});
+
 describe('contact properties', () => {
   test('only documented fields are sent and API keys never appear in logs or bodies', async () => {
     await signup('Field Check', 'fields@example.com', { marketing_consent: true });

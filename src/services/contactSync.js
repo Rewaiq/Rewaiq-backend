@@ -3,6 +3,7 @@
 // the user explicitly changed consent (job.payload.apply_consent). Ordinary data syncs never touch it,
 // so an unsubscribed person is never re-subscribed and existing General or waitlist contacts keep their state.
 const pool = require('../config/db');
+const { setMarketingConsent } = require('./consent');
 const resend = require('../config/resendClient');
 const { ResendError } = resend;
 
@@ -20,7 +21,7 @@ const buildProperties = (user, source) => ({
   full_name: String(user.full_name || ''),
   rewaiq_user_id: String(user.id),
   role: String(user.role || 'user'),
-  registered_at: new Date(user.created_at).toISOString(),
+  registered_at: user.created_at_iso,
   marketing_consent: user.marketing_opt_in ? 'true' : 'false',
   signup_source: String(source || 'email')
 });
@@ -28,16 +29,40 @@ const buildProperties = (user, source) => ({
 const loadUser = async (id) => {
   try {
     const r = await pool.query(
-      `SELECT id, full_name, email, role, created_at, is_email_verified, marketing_opt_in FROM users WHERE id = $1`, [id]
+      `SELECT id, full_name, email, role, to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at_iso, is_email_verified, marketing_opt_in FROM users WHERE id = $1`, [id]
     );
     return r.rows[0] || null;
   } catch (err) {
     // Migration not run yet: fall back so the sync still works, with consent treated as false.
     if (err.code !== '42703') throw err;
     const r = await pool.query(
-      `SELECT id, full_name, email, role, created_at, is_email_verified FROM users WHERE id = $1`, [id]
+      `SELECT id, full_name, email, role, to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS created_at_iso, is_email_verified FROM users WHERE id = $1`, [id]
     );
     return r.rows[0] ? { ...r.rows[0], marketing_opt_in: false } : null;
+  }
+};
+
+// The existing waitlist unsubscribe page (GET /api/email/unsubscribe) records opt outs in email_unsubscribes.
+// Those people must stay unsubscribed. A missing table or column just means there is nothing to honour.
+const waitlistUnsubscribed = async (email) => {
+  try {
+    const r = await pool.query('SELECT 1 FROM email_unsubscribes WHERE LOWER(email) = $1 LIMIT 1', [email]);
+    return r.rows.length > 0;
+  } catch (err) {
+    if (err.code === '42P01' || err.code === '42703') return false;
+    throw err;
+  }
+};
+
+// Where the user's latest opt in came from. Only a deliberate choice in the profile counts as renewed consent
+// after a waitlist unsubscribe; a signup tick does not, because we cannot tell which came first.
+const latestOptInSource = async (userId) => {
+  try {
+    const r = await pool.query('SELECT event, source FROM marketing_consent_events WHERE user_id = $1 ORDER BY id DESC LIMIT 1', [userId]);
+    return r.rows[0] && r.rows[0].event === 'opt_in' ? r.rows[0].source : null;
+  } catch (err) {
+    if (err.code === '42P01') return null;
+    throw err;
   }
 };
 
@@ -52,11 +77,23 @@ const processContactSync = async (job) => {
   if (!user.is_email_verified) return { outcome: 'skipped_unverified' };
 
   const email = String(user.email).trim().toLowerCase();
+  // A waitlist unsubscribe always wins unless the user later opted in again from their profile.
+  let forceUnsubscribed = false;
+  if (await waitlistUnsubscribed(email)) {
+    const renewed = user.marketing_opt_in === true && (await latestOptInSource(user.id)) === 'profile';
+    if (!renewed) {
+      forceUnsubscribed = true;
+      if (user.marketing_opt_in === true) {
+        await setMarketingConsent(user.id, false, 'waitlist_unsubscribe', { push: false });
+        user.marketing_opt_in = false;
+      }
+    }
+  }
   // Subscription state is written only for an explicit consent change, or for the activation job of
   // someone who ticked the signup box (that tick is renewed consent, even for an older unsubscribed contact).
   // An unticked signup never writes it, so an old unsubscribe is never undone by registering.
   const ticked = String(job.dedupe_key || '').endsWith(':activation') && user.marketing_opt_in === true;
-  const applyConsent = job.payload?.apply_consent === true || ticked;
+  const applyConsent = forceUnsubscribed || job.payload?.apply_consent === true || ticked;
   const properties = buildProperties(user, job.payload?.source);
   const names = splitName(user.full_name);
   const patchBody = { ...names, properties, ...(applyConsent ? { unsubscribed: !user.marketing_opt_in } : {}) };
