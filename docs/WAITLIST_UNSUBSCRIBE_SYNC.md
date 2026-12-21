@@ -11,9 +11,11 @@ Branch: `feature/waitlist-unsubscribe-sync` (built on `feature/resend-sync`, whi
 - If the queue table is missing (migration not run), the page still works and the problem is logged.
 - A registered user who unsubscribes this way has their consent switched off by the existing Resend webhook once Resend reports the change.
 
-## Not included (decide separately)
-- Existing rows already in `email_unsubscribes` are not pushed to Resend. A one time catch up (unsubscribe only) can be added as an admin action if you want it.
-- If the `waitlist` table does not exist, the page's existing lookup fails as it does today. This change does not alter that.
+## Production findings (read only checks, 21 Dec 2026)
+- `email_unsubscribes` exists with columns id, email, token, unsubscribed_at, and has 0 rows.
+- No `waitlist` table and no `unsubscribe_token` column exist in any schema.
+- So the existing unsubscribe page cannot work today: its lookup joins a table that does not exist, so every click returns "Error processing unsubscribe". This branch cannot do anything in production until the page itself is fixed or replaced. Do not merge it expecting an effect.
+- Existing Resend unsubscribes already reach the database through the signed Resend webhook in `feature/resend-sync`.
 
 ## Production steps
 Needs the `integration_outbox` table from `docs/resend-sync/001_resend_sync.sql` and `RESEND_API_KEY`. No new environment variables or Resend settings. Merge after `feature/resend-sync`.
