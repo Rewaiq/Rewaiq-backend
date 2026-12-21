@@ -36,10 +36,18 @@ CREATE TABLE IF NOT EXISTS integration_outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_due ON integration_outbox (status, next_attempt_at);
 
-/* Supabase exposes public tables through its REST API. These two tables hold user ids and
-   consent history, so lock them to the backend. The backend connects as the table owner
-   (the postgres role), which is not affected by row level security. */
-ALTER TABLE marketing_consent_events ENABLE ROW LEVEL SECURITY;
-ALTER TABLE integration_outbox ENABLE ROW LEVEL SECURITY;
+/* Supabase exposes public tables through its REST API to the anon and authenticated roles.
+   These two tables hold user ids and consent history, so take those roles' access away.
+   The backend does not use those roles. Skipped automatically where the roles do not exist. */
+DO $$
+DECLARE r TEXT;
+BEGIN
+  FOREACH r IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+      EXECUTE format('REVOKE ALL ON TABLE marketing_consent_events, integration_outbox FROM %I', r);
+      EXECUTE format('REVOKE ALL ON SEQUENCE marketing_consent_events_id_seq, integration_outbox_id_seq FROM %I', r);
+    END IF;
+  END LOOP;
+END $$;
 
 COMMIT;

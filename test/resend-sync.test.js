@@ -549,6 +549,23 @@ describe('review probes', () => {
     assert.equal(contacts.get('quiet@example.com').unsubscribed, true);
   });
 
+  test('the migration closes the REST API roles out of the new tables when those roles exist', async () => {
+    for (const r of ['anon', 'authenticated']) {
+      await pool.query(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${r}') THEN CREATE ROLE ${r}; END IF; END $$`);
+      await pool.query(`GRANT ALL ON TABLE marketing_consent_events, integration_outbox TO ${r}`);
+    }
+    await pool.query(fs.readFileSync(path.join(__dirname, '../docs/resend-sync/001_resend_sync.sql'), 'utf8'));
+    for (const r of ['anon', 'authenticated']) {
+      for (const t of ['marketing_consent_events', 'integration_outbox']) {
+        for (const priv of ['SELECT', 'INSERT', 'UPDATE', 'DELETE']) {
+          assert.equal((await pool.query(`SELECT has_table_privilege('${r}', 'public.${t}', '${priv}') AS ok`)).rows[0].ok, false, `${r} ${priv} ${t}`);
+        }
+      }
+    }
+    const id = await signup('Still Fine', 'stillfine@example.com');
+    assert.ok(id); assert.equal((await jobs('contact_sync')).length, 1, 'the backend role is unaffected');
+  });
+
   test('the migration can be applied a second time without error or data loss', async () => {
     const id = await signup('Twice', 'twice@example.com', { marketing_consent: true });
     await pool.query(fs.readFileSync(path.join(__dirname, '../docs/resend-sync/001_resend_sync.sql'), 'utf8'));

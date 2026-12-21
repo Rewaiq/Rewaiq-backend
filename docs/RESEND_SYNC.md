@@ -29,7 +29,7 @@ Until RESEND_USERS_SEGMENT_ID and REGISTRATION_NOTIFY_EMAILS are set, jobs wait 
 
 ## Exact production steps (each needs your approval; maintenance stays ON throughout)
 0. Supabase SQL editor: run `docs/resend-sync/000_precheck_readonly.sql` (read only) and check the expected results in its comments.
-1. Supabase SQL editor: run `docs/resend-sync/001_resend_sync.sql` (additive, safe to repeat). Existing users get marketing_opt_in = false.
+1. Supabase SQL editor: run `docs/resend-sync/001_resend_sync.sql` (additive, safe to repeat). Existing users get marketing_opt_in = false. The two new tables are also closed to Supabase's anon and authenticated roles.
 2. Resend, Segments: create "Rewaiq Users" (plan allows 3, 1 used). Copy its ID.
 3. Resend, Contact properties: create `rewaiq_user_id`, `role`, `registered_at`, `marketing_consent`, `signup_source` (type string). `full_name` exists.
 4. Merge `feature/resend-sync` to main (backend and frontend). Deploy backend first.
