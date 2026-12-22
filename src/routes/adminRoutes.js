@@ -14,6 +14,7 @@ const {
   deactivateTask
 } = require('../controllers/adminController');
 
+const { getOutbox, retryOutbox } = require('../controllers/outboxAdminController');
 const { protect } = require('../middleware/auth');
 const requireAdmin = require('../middleware/requireAdmin');
 
@@ -163,5 +164,7 @@ router.delete('/blocked-ips/:id', protect, async (req, res) => {
     });
   }
 });
+router.get('/outbox', getOutbox);
+router.post('/outbox/retry', retryOutbox);
 
 module.exports = router;

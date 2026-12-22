@@ -1,5 +1,6 @@
 require('dotenv').config();
 const app = require('./app');
+const { startWorker } = require('./services/outboxWorker');
 
 // ==========================================
 // GLOBAL CRASH GUARDS (Crucial for Railway)
@@ -25,4 +26,5 @@ const PORT = process.env.PORT || 5000;
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Rewaiq server running on port ${PORT}`);
+  startWorker(); // OUTBOX_WORKER=off disables it
 });

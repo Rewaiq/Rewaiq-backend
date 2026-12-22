@@ -28,7 +28,8 @@
     "nodemailer": "^6.9.13",
     "passport": "^0.7.0",
     "passport-google-oauth20": "^2.0.0",
-    "pg": "^8.20.0"
+    "pg": "^8.20.0",
+    "svix": "^2.11.2"
   },
   "devDependencies": {
     "nodemon": "^3.1.14"

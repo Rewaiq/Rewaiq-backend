@@ -1,26 +1,19 @@
 require('dotenv').config();
 
+const resend = require('./resendClient');
+const { escapeHtml } = require('../utils/escapeHtml');
+
 const sendEmail = async (to, subject, html) => {
-  const response = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${process.env.RESEND_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
+  try {
+    return await resend.sendEmail({
       from: 'Rewaiq <info@updates.rewaiq.com.ng>',
       to,
-      subject,
+      subject: String(subject).replace(/[\r\n]+/g, ' '),
       html,
-    }),
-  });
-
-  if (!response.ok) {
-    const error = await response.json();
-    throw new Error(`Email failed: ${JSON.stringify(error)}`);
+    });
+  } catch (err) {
+    throw new Error(`Email failed: ${err.message}`);
   }
-
-  return response.json();
 };
 
 const sendOTP = async (email, otp, name) => {
@@ -39,7 +32,7 @@ const sendOTP = async (email, otp, name) => {
   </tr>
   <tr>
     <td style="background:#ffffff;padding:40px;">
-      <p style="margin:0 0 8px;font-size:20px;font-weight:700;color:#0A1628;">Hi ${name} 👋</p>
+      <p style="margin:0 0 8px;font-size:20px;font-weight:700;color:#0A1628;">Hi ${escapeHtml(name)} 👋</p>
       <p style="margin:0 0 24px;font-size:15px;color:#555555;line-height:1.7;">
         Here is your verification code to complete your Rewaiq account setup.
       </p>
@@ -84,7 +77,7 @@ const sendWelcome = async (email, name) => {
   </tr>
   <tr>
     <td style="background:#ffffff;padding:40px;">
-      <p style="margin:0 0 8px;font-size:22px;font-weight:700;color:#0A1628;">Welcome aboard, ${name}! 🎉</p>
+      <p style="margin:0 0 8px;font-size:22px;font-weight:700;color:#0A1628;">Welcome aboard, ${escapeHtml(name)}! 🎉</p>
       <p style="margin:0 0 24px;font-size:15px;color:#555555;line-height:1.7;">
         Your account is verified. You are now part of Africa's digital earning platform.
       </p>
@@ -157,7 +150,7 @@ const sendPasswordReset = async (email, otp, name) => {
   <tr>
     <td style="background:#ffffff;padding:40px;">
       <p style="margin:0 0 8px;font-size:20px;font-weight:700;color:#0A1628;">Password Reset</p>
-      <p style="margin:0 0 24px;font-size:15px;color:#555555;">Hi ${name}, use this code to reset your password:</p>
+      <p style="margin:0 0 24px;font-size:15px;color:#555555;">Hi ${escapeHtml(name)}, use this code to reset your password:</p>
       <table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:24px;">
         <tr>
           <td align="center" style="background:#0A1628;border-radius:12px;padding:28px 20px;">
@@ -183,4 +176,4 @@ const sendPasswordReset = async (email, otp, name) => {
   `);
 };
 
-module.exports = { sendOTP, sendWelcome, sendPasswordReset };
+module.exports = { sendEmail, sendOTP, sendWelcome, sendPasswordReset };

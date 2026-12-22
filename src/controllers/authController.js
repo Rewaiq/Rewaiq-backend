@@ -3,6 +3,8 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const { sendOTP, sendWelcome } = require('../config/email');
+const { enqueueSafely } = require('../services/outbox');
+const { setMarketingConsent } = require('../services/consent');
 const { isMaintenanceEnabled, sendMaintenance } = require('../middleware/maintenance');
 
 const REFERRAL_REWARD_COINS = 100;
@@ -124,6 +126,16 @@ const register = async (req, res) => {
     );
 
     const newUserId = newUser.rows[0].id;
+
+    // Optional marketing opt-in. Registration is NOT consent: only an explicit true counts.
+    // Best effort, so registration never fails because of it.
+    if (req.body.marketing_consent === true || req.body.marketing_consent === 'true') {
+      try {
+        await setMarketingConsent(newUserId, true, 'signup', { push: false });
+      } catch (consentErr) {
+        console.error('Recording marketing consent failed:', consentErr.message);
+      }
+    }
 
     // 5. Welcome bonus
     await pool.query(
@@ -276,6 +288,16 @@ const verifyOTP = async (req, res) => {
         );
       }
     }
+
+    // Queue the Resend contact sync and the team alert. enqueueSafely uses a savepoint,
+    // so a queue problem can never fail or roll back verification.
+    await enqueueSafely(client, {
+      kind: 'contact_sync', userId: userData.id, dedupeKey: `contact_sync:${userData.id}:activation`,
+      payload: { source: 'email' }
+    });
+    await enqueueSafely(client, {
+      kind: 'admin_notify', userId: userData.id, dedupeKey: `admin_notify:${userData.id}`
+    });
 
     await client.query('COMMIT');
 
